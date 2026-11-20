@@ -1,4 +1,4 @@
-"""FastAPI service: unpack a single-manifest OCI Image Layout tar into rootfs.tar."""
+"""FastAPI service: unpack OCI Image Layout tars / extract a sparse disk."""
 
 from __future__ import annotations
 
@@ -9,12 +9,13 @@ import tempfile
 from contextlib import asynccontextmanager
 from functools import partial
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
+from .disk_extractor import extract_disk
 from .sample_image import build_sample_image
-from .unpacker import CHUNK, UnpackError, unpack_image
+from .unpacker import CHUNK, UnpackError, extract_layout, unpack_image
 
 logger = logging.getLogger("oci-unpacker")
 
@@ -38,17 +39,22 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="OCI Image Unpacker",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Upload an OCI Image Layout tar containing exactly one manifest and "
-        "get the reconstructed `rootfs.tar` back.\n\n"
+        "either reconstruct the whole `rootfs.tar` (`POST /unpack`) or pull a "
+        "single sparse virtual disk out of it (`POST /extract-disk`).\n\n"
         "* verifies blob presence, size and SHA-256, plus config `diff_ids`;\n"
         "* supports plain and gzip layers;\n"
         "* whiteouts / opaque markers only delete lower-layer content;\n"
         "* hardlink overwrite is byte-safe for the other end;\n"
         "* paths and links can never escape the per-request sandbox;\n"
+        "* `/extract-disk` only returns GNU PAX sparse 1.0 disks, never "
+        "materialises holes as zero bytes and never stores other files' "
+        "content;\n"
         "* any missing/corrupt/illegal input fails the whole request.\n\n"
-        "Try it: download `GET /sample-image`, then upload it to `POST /unpack`."
+        "Try it: download `GET /sample-image`, then upload it to `POST /unpack` "
+        "or point `POST /extract-disk` at `/disks/root-disk.img`."
     ),
     lifespan=lifespan,
 )
@@ -61,6 +67,7 @@ def root():
         "docs": "/docs",
         "endpoints": {
             "unpack": "POST /unpack",
+            "extract_disk": "POST /extract-disk",
             "sample_image": "GET /sample-image",
             "healthz": "GET /healthz",
         },
@@ -123,5 +130,61 @@ def unpack(
         rootfs_tar,
         media_type="application/x-tar",
         filename="rootfs.tar",
+        background=BackgroundTask(partial(shutil.rmtree, work, ignore_errors=True)),
+    )
+
+
+@app.post(
+    "/extract-disk",
+    summary="Extract one sparse virtual disk from an OCI Image Layout tar",
+    response_description=(
+        "A tar containing only the named disk, encoded as GNU PAX sparse 1.0"
+    ),
+    responses={
+        200: {"content": {"application/x-tar": {}}},
+        400: {
+            "description": "Bad path, no qualifying sparse disk, corrupt sparse "
+            "map, or failed digest/layer verification -- nothing is returned."
+        },
+    },
+)
+def extract_disk_endpoint(
+    file: UploadFile = File(
+        ..., description="OCI Image Layout tar containing exactly one manifest"
+    ),
+    path: str = Form(
+        ...,
+        description=(
+            "Absolute path of the disk inside the image, e.g. "
+            "'/var/lib/vms/disk.raw'. The final target must be a GNU PAX "
+            "sparse 1.0 regular file (a hardlink to one is allowed)."
+        ),
+    ),
+):
+    work = tempfile.mkdtemp(prefix="req-", dir=WORK_ROOT)
+    try:
+        upload_path = os.path.join(work, "upload.tar")
+        with open(upload_path, "wb") as out:
+            shutil.copyfileobj(file.file, out, CHUNK)
+        layout_dir = os.path.join(work, "layout")
+        os.makedirs(layout_dir)
+        # Same layout extraction / verification rules as /unpack.
+        extract_layout(upload_path, layout_dir)
+        disk_tar = os.path.join(work, "disk.tar")
+        extract_disk(layout_dir, path, disk_tar)
+    except UnpackError as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        logger.exception("unexpected error while extracting disk")
+        raise HTTPException(status_code=500, detail="internal error")
+    # The archive member is named after the basename of the supplied path;
+    # the download filename mirrors it with a .tar suffix.
+    arcname = path.rstrip("/").split("/")[-1] or "disk"
+    return FileResponse(
+        disk_tar,
+        media_type="application/x-tar",
+        filename=f"{arcname}.tar",
         background=BackgroundTask(partial(shutil.rmtree, work, ignore_errors=True)),
     )

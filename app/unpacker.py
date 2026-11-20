@@ -159,6 +159,33 @@ def _verify_blob(path, descriptor, what):
     return actual
 
 
+def _decompress_gzip(blob_path, dst_path, index):
+    """Decompress a gzip layer blob to *dst_path*, returning the SHA-256 of
+    the decompressed tar bytes.  Raises UnpackError on bad gzip data."""
+    h = hashlib.sha256()
+    try:
+        with gzip.open(blob_path, "rb") as src, open(dst_path, "wb") as dst:
+            for blk in iter(lambda: src.read(CHUNK), b""):
+                h.update(blk)
+                dst.write(blk)
+    except (OSError, EOFError) as e:
+        raise UnpackError(f"layer {index}: gzip decompression failed: {e}")
+    return h.hexdigest()
+
+
+def _hash_gzip(blob_path, index):
+    """Return the SHA-256 of the decompressed bytes of a gzip layer blob
+    without writing the result anywhere."""
+    h = hashlib.sha256()
+    try:
+        with gzip.open(blob_path, "rb") as src:
+            for blk in iter(lambda: src.read(CHUNK), b""):
+                h.update(blk)
+    except (OSError, EOFError) as e:
+        raise UnpackError(f"layer {index}: gzip decompression failed: {e}")
+    return h.hexdigest()
+
+
 def _prepare_layer(blob_path, media_type, expected_diff_id, workdir, index):
     """Verify one layer blob, decompress if needed, verify its diff_id.
 
@@ -169,15 +196,7 @@ def _prepare_layer(blob_path, media_type, expected_diff_id, workdir, index):
         tar_path = blob_path
     elif media_type in GZIP_MEDIA_TYPES:
         tar_path = os.path.join(workdir, f"layer-{index}.tar")
-        h = hashlib.sha256()
-        try:
-            with gzip.open(blob_path, "rb") as src, open(tar_path, "wb") as dst:
-                for blk in iter(lambda: src.read(CHUNK), b""):
-                    h.update(blk)
-                    dst.write(blk)
-        except (OSError, EOFError) as e:
-            raise UnpackError(f"layer {index}: gzip decompression failed: {e}")
-        digest = h.hexdigest()
+        digest = _decompress_gzip(blob_path, tar_path, index)
     else:
         raise UnpackError(f"layer {index}: unsupported mediaType {media_type!r}")
     if digest != expected_diff_id:
@@ -186,6 +205,16 @@ def _prepare_layer(blob_path, media_type, expected_diff_id, workdir, index):
             f"(config says sha256:{expected_diff_id}, got sha256:{digest})"
         )
     return tar_path
+
+
+def _layer_digest(blob_path, media_type, index):
+    """Return the diff_id (SHA-256 of the uncompressed tar) of a layer,
+    without materialising gzip layers on disk."""
+    if media_type in TAR_MEDIA_TYPES:
+        return _sha256_file(blob_path)
+    if media_type in GZIP_MEDIA_TYPES:
+        return _hash_gzip(blob_path, index)
+    raise UnpackError(f"layer {index}: unsupported mediaType {media_type!r}")
 
 
 def load_and_verify(layout_dir, workdir):
@@ -344,6 +373,40 @@ def _apply_meta(path, member, is_link):
         pass
 
 
+def _copy_sparse(src, out, member, sparse):
+    """Copy a GNU sparse member's data segments, leaving real holes behind.
+
+    *sparse* is tarfile's ``(logical_offset, numbytes)`` map.  The source
+    file object presents the *logical* file (holes read as zeros); we seek
+    over the hole ranges and only write the allocated segments, so a
+    multi-GiB disk never materialises its holes.
+    """
+    logical_size = member.size
+    # A trailing (size, 0) record may appear; drop zero-length entries.
+    extents = [(off, nb) for off, nb in sparse if nb > 0]
+    cursor = 0
+    for off, nb in extents:
+        if off > cursor:
+            # hole: jump over it in both source and destination instead of
+            # streaming gigabytes of synthetic zeros
+            src.seek(off, os.SEEK_SET)
+            out.seek(off, os.SEEK_SET)
+        remaining = nb
+        while remaining:
+            blk = src.read(min(CHUNK, remaining))
+            if not blk:
+                raise UnpackError(
+                    f"unexpected end of sparse data for {member.name!r}"
+                )
+            out.write(blk)
+            remaining -= len(blk)
+        cursor = off + nb
+    # set the final logical size; the space beyond the last segment stays a
+    # real hole (works on tmpfs too, unlike SEEK_HOLE punching)
+    out.flush()
+    os.ftruncate(out.fileno(), logical_size)
+
+
 def _apply_entry(tf, member, rel, rootfs, dir_meta):
     dest = _resolve_within(rootfs, rel)
     parent = os.path.dirname(dest)
@@ -371,7 +434,13 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".unpack-")
         try:
             with os.fdopen(fd, "wb") as out:
-                shutil.copyfileobj(src, out, CHUNK)
+                sparse = getattr(member, "sparse", None)
+                if sparse and hasattr(os, "SEEK_DATA"):
+                    # GNU PAX sparse member: honour the hole map instead of
+                    # letting tarfile emit gigabytes of synthetic zeros.
+                    _copy_sparse(src, out, member, sparse)
+                else:
+                    shutil.copyfileobj(src, out, CHUNK)
             os.replace(tmp, dest)
         finally:
             if os.path.lexists(tmp):
@@ -499,7 +568,85 @@ def _apply_deferred_dir_meta(dir_meta):
 # ---------------------------------------------------------------------------
 
 
-def _tar_add(tf, rootfs, rel, inode_map):
+def _is_sparse_file(path, st):
+    """True when *path* has real holes (allocated blocks below its size)."""
+    if not hasattr(os, "SEEK_DATA") or st.st_size == 0:
+        return False
+    # st_blocks is in 512-byte units; a fully allocated file of st_size bytes
+    # needs at least ceil(size/512) blocks.
+    return st.st_blocks * 512 < st.st_size
+
+
+def _scan_extents(path, size):
+    """Return [(offset, numbytes)] allocated extents via SEEK_DATA/SEEK_HOLE."""
+    extents = []
+    with open(path, "rb") as f:
+        pos = 0
+        while pos < size:
+            try:
+                data_start = os.lseek(f.fileno(), pos, os.SEEK_DATA)
+            except OSError:
+                break  # the rest is a hole
+            if data_start >= size:
+                break
+            hole = os.lseek(f.fileno(), data_start, os.SEEK_HOLE)
+            extents.append((data_start, min(hole, size) - data_start))
+            pos = hole
+    return extents
+
+
+
+def _write_sparse_member(out, rel, path, st):
+    """Write one GNU PAX sparse 1.0 member (xheader + header + map + data)
+    directly to binary stream *out*.  Only allocated extents are copied."""
+    realsize = st.st_size
+    extents = _scan_extents(path, realsize)
+    pax_headers = {
+        "GNU.sparse.major": "1",
+        "GNU.sparse.minor": "0",
+        "GNU.sparse.name": rel,
+        "GNU.sparse.realsize": str(realsize),
+    }
+    out.write(tarfile.TarInfo._create_pax_generic_header(
+        pax_headers, tarfile.XHDTYPE, tarfile.ENCODING))
+
+    map_lines = [str(len(extents))]
+    for off, nb in extents:
+        map_lines.append(str(off))
+        map_lines.append(str(nb))
+    map_lines.append(str(realsize))
+    map_lines.append("0")
+    map_text = ("\n".join(map_lines) + "\n").encode("ascii")
+    if len(map_text) > 512:
+        raise UnpackError(f"sparse map too large for {rel!r}")
+    map_block = map_text + b"\x00" * (512 - len(map_text))
+    stored_size = sum(nb for _, nb in extents)
+
+    member = tarfile.TarInfo(rel)
+    member.mode = stat.S_IMODE(st.st_mode)
+    member.mtime = int(st.st_mtime)
+    member.uid = st.st_uid
+    member.gid = st.st_gid
+    member.size = 512 + stored_size
+    out.write(member.tobuf(
+        tarfile.USTAR_FORMAT, tarfile.ENCODING, "surrogateescape"))
+    out.write(map_block)
+    with open(path, "rb") as f:
+        for off, nb in extents:
+            f.seek(off)
+            remaining = nb
+            while remaining:
+                blk = f.read(min(CHUNK, remaining))
+                if not blk:
+                    raise UnpackError(f"unexpected end of sparse file {rel!r}")
+                out.write(blk)
+                remaining -= len(blk)
+    pad = (512 - (stored_size % 512)) % 512
+    if pad:
+        out.write(b"\x00" * pad)
+
+
+def _tar_add(out, rootfs, rel, inode_map):
     full = os.path.join(rootfs, rel)
     st = os.lstat(full)
     ti = tarfile.TarInfo(rel)
@@ -509,48 +656,61 @@ def _tar_add(tf, rootfs, rel, inode_map):
     ti.gid = st.st_gid
     if stat.S_ISDIR(st.st_mode):
         ti.type = tarfile.DIRTYPE
-        tf.addfile(ti)
+        out.write(ti.tobuf(tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape"))
         for child in sorted(os.listdir(full)):
-            _tar_add(tf, rootfs, rel + "/" + child, inode_map)
+            _tar_add(out, rootfs, rel + "/" + child, inode_map)
     elif stat.S_ISLNK(st.st_mode):
         ti.type = tarfile.SYMTYPE
         ti.linkname = os.readlink(full)
-        tf.addfile(ti)
+        out.write(ti.tobuf(tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape"))
     elif stat.S_ISREG(st.st_mode):
         key = (st.st_dev, st.st_ino)
         if st.st_nlink > 1 and key in inode_map:
             ti.type = tarfile.LNKTYPE
             ti.linkname = inode_map[key]
-            tf.addfile(ti)
+            out.write(ti.tobuf(
+                tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape"))
         else:
             if st.st_nlink > 1:
                 inode_map[key] = rel
-            ti.type = tarfile.REGTYPE
-            ti.size = st.st_size
-            with open(full, "rb") as f:
-                tf.addfile(ti, f)
+            if _is_sparse_file(full, st):
+                _write_sparse_member(out, rel, full, st)
+            else:
+                ti.type = tarfile.REGTYPE
+                ti.size = st.st_size
+                header = ti.tobuf(
+                    tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape")
+                out.write(header)
+                with open(full, "rb") as f:
+                    shutil.copyfileobj(f, out, CHUNK)
+                pad = (512 - (st.st_size % 512)) % 512
+                if pad:
+                    out.write(b"\x00" * pad)
     elif stat.S_ISFIFO(st.st_mode):
         ti.type = tarfile.FIFOTYPE
-        tf.addfile(ti)
+        out.write(ti.tobuf(tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape"))
     elif stat.S_ISCHR(st.st_mode):
         ti.type = tarfile.CHRTYPE
         ti.devmajor = os.major(st.st_rdev)
         ti.devminor = os.minor(st.st_rdev)
-        tf.addfile(ti)
+        out.write(ti.tobuf(tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape"))
     elif stat.S_ISBLK(st.st_mode):
         ti.type = tarfile.BLKTYPE
         ti.devmajor = os.major(st.st_rdev)
         ti.devminor = os.minor(st.st_rdev)
-        tf.addfile(ti)
+        out.write(ti.tobuf(tarfile.PAX_FORMAT, tarfile.ENCODING, "surrogateescape"))
     else:
         raise UnpackError(f"unsupported file type in rootfs: {rel}")
 
 
 def build_rootfs_tar(rootfs, out_path):
     tmp = out_path + ".tmp"
-    with tarfile.open(tmp, "w", format=tarfile.PAX_FORMAT) as tf:
+    # Blocks are written directly (rather than through TarFile) so sparse
+    # members can be emitted with their GNU PAX sparse 1.0 hole maps intact.
+    with open(tmp, "wb") as out:
         for child in sorted(os.listdir(rootfs)):
-            _tar_add(tf, rootfs, child, {})
+            _tar_add(out, rootfs, child, {})
+        out.write(b"\x00" * 1024)  # two zero blocks mark end of archive
     os.replace(tmp, out_path)
 
 

@@ -11,7 +11,10 @@ tar) and exercises every tricky behaviour of the unpacker:
 * one end of a hardlink pair being overwritten -- the other end must keep
   its original bytes;
 * relative and absolute symlinks;
-* permission bits (0755 executables, 0600 secrets, 0700 directory).
+* permission bits (0755 executables, 0600 secrets, 0700 directory);
+* a GNU PAX sparse 1.0 virtual disk plus a hardlink to it; an upper layer
+  replaces one end with a non-sparse file, so the hardlinked end still
+  serves the original sparse disk for ``POST /extract-disk``.
 
 Expected final rootfs::
 
@@ -20,6 +23,9 @@ Expected final rootfs::
     bin/tool                "tool-v2\n"  mode 0755 (overwritten end of the hardlink pair)
     bin/tool-link           "tool-v1\n"            (other end keeps original bytes)
     bin/tool-alias          symlink -> "tool"
+    disks/root-disk.img     GNU PAX sparse 1.0, logical 1 GiB, data at both ends
+    disks/root-disk.link    hardlink to the same sparse inode
+    disks/replaced.img      plain (non-sparse) file -- the overwritten end
     etc/motd                "hello from sample image\n"
     etc/motd-link           symlink -> "/etc/motd"
     secret/public.txt       "now public\n"         (opaque dir: token.txt is gone)
@@ -44,6 +50,19 @@ MT_LAYER = "application/vnd.oci.image.layer.v1.tar"
 MT_LAYER_GZ = "application/vnd.oci.image.layer.v1.tar+gzip"
 
 FIXED_MTIME = 1_700_000_000  # deterministic output
+
+# The sample virtual disk: 1 GiB logical, 4 KiB of data at each end, the
+# rest holes.  Stored tar payload is therefore only ~8 KiB.
+DISK_LOGICAL_SIZE = 1024 * 1024 * 1024
+
+
+def _fill(pattern: bytes, size: int) -> bytes:
+    return (pattern * (size // len(pattern) + 1))[:size]
+
+
+DISK_HEAD = _fill(b"DISK-HEAD-", 4096)
+DISK_TAIL = _fill(b"DISK-TAIL-", 4096)
+assert len(DISK_HEAD) == 4096 and len(DISK_TAIL) == 4096
 
 
 def _sha256(data: bytes) -> str:
@@ -84,6 +103,45 @@ def _add_whiteout(tf, name):
     _add_file(tf, name, b"", 0o000)
 
 
+def _add_sparse_file(tf, name, realsize, extents, segments, mode=0o600):
+    """Add a GNU PAX sparse 1.0 member (GNU tar 1.x in-data-map dialect).
+
+    *extents* is a list of (logical_offset, numbytes); *segments* are the
+    stored data blocks in the same order.  Only the stored segments are
+    written -- holes are never padded with zero bytes.
+    """
+    pax_headers = {
+        "GNU.sparse.major": "1",
+        "GNU.sparse.minor": "0",
+        "GNU.sparse.name": name,
+        "GNU.sparse.realsize": str(realsize),
+    }
+    xheader = tarfile.TarInfo._create_pax_generic_header(
+        pax_headers, tarfile.XHDTYPE, tarfile.ENCODING
+    )
+    map_lines = [str(len(extents))]
+    for off, nb in extents:
+        map_lines.append(str(off))
+        map_lines.append(str(nb))
+    map_lines.append(str(realsize))
+    map_lines.append("0")
+    map_text = ("\n".join(map_lines) + "\n").encode("ascii")
+    map_block = map_text + b"\x00" * (512 - len(map_text))
+    stored = map_block + b"".join(segments)
+
+    ti = tarfile.TarInfo(name)
+    ti.type = tarfile.REGTYPE
+    ti.mode = mode
+    ti.mtime = FIXED_MTIME
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    ti.size = len(stored)
+    tf.fileobj.write(xheader)
+    tf.addfile(ti, io.BytesIO(stored))
+
+
 def _layer1_tar() -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
@@ -100,6 +158,17 @@ def _layer1_tar() -> bytes:
         _add_file(tf, "app/data/rebuilt.txt", b"rebuilt: old\n")
         _add_dir(tf, "secret", 0o700)
         _add_file(tf, "secret/token.txt", b"secret-token\n", 0o600)
+        # a 1 GiB sparse virtual disk (only the two 4 KiB ends are stored)
+        # and a second name hardlinked to the same inode
+        _add_dir(tf, "disks", 0o700)
+        _add_sparse_file(
+            tf,
+            "disks/root-disk.img",
+            DISK_LOGICAL_SIZE,
+            [(0, 4096), (DISK_LOGICAL_SIZE - 4096, 4096)],
+            [DISK_HEAD, DISK_TAIL],
+        )
+        _add_hardlink(tf, "disks/root-disk.link", "disks/root-disk.img")
     return buf.getvalue()
 
 
@@ -120,6 +189,13 @@ def _layer2_tar() -> bytes:
         # affects lower layers, so the new content must survive
         _add_file(tf, "app/data/rebuilt.txt", b"rebuilt: new\n")
         _add_whiteout(tf, "app/data/.wh.rebuilt.txt")
+        # overwrite ONE end of the sparse-disk hardlink pair with a plain
+        # non-sparse file: the other end (root-disk.link) must still serve
+        # the original sparse disk.  root-disk.img is recreated as a regular
+        # file and hardlinked to replaced.img, while the old inode survives
+        # under root-disk.link.
+        _add_file(tf, "disks/replaced.img", b"i am no longer sparse\n", 0o644)
+        _add_hardlink(tf, "disks/root-disk.img", "disks/replaced.img")
     return buf.getvalue()
 
 
